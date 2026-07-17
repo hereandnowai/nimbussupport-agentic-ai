@@ -1,0 +1,39 @@
+# ---- Secrets (never commit real credentials) ----
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# ---- Python ----
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info/
+.venv/
+venv/
+.python-version
+
+# ---- Vector store / generated data ----
+backend/chroma_db/
+*.sqlite3
+
+# ---- Node / frontend ----
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# ---- Editor / OS ----
+.vscode/
+.idea/
+.DS_Store
+*.log
+
+# ---- HERE AND NOW AI convention ----
+social-media-content/
+
+# ---- Scratch ----
+/tmp/
+*.tmp
