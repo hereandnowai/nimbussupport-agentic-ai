@@ -24,8 +24,7 @@ wrote actually works before you move on.
 
    ```bash
    cd backend
-   uv init
-   uv python pin 3.13          # PyO3/pydantic-core have no wheels for 3.14 yet
+   uv init --python 3.13       # PyO3/pydantic-core have no wheels for 3.14 yet
    ```
 2. **Add dependencies** (one line — explain each as it installs)
 
@@ -40,8 +39,7 @@ wrote actually works before you move on.
    - `rank-bm25` — keyword search, the other half of hybrid retrieval
    - `langchain-text-splitters` — markdown-aware chunking
 3. **Point VS Code at the project's environment** — do this NOW, the moment the
-   `.venv` exists, so you never see red `Import "semantic_kernel..." could not be
-   resolved` underlines while teaching.
+   `.venv` exists, so you never see red `Import "semantic_kernel..." could not be resolved` underlines while teaching.
 
    Create **`.vscode/settings.json`** at the project root with:
 
@@ -66,6 +64,7 @@ wrote actually works before you move on.
 
    > If you ever pin a different Python version, update `python3.13` in the
    > `extraPaths` line to match (e.g. `python3.12`).
+   >
 4. **Create `backend/.env`** with your Azure OpenAI credentials:
 
    ```
@@ -353,3 +352,163 @@ account (click a card on the login screen), and run the questions in
 That's why config → kernel → data → RAG → plugins → filter → agent → routes →
 main. Each checkpoint fails loudly if a step was skipped, so you never debug a
 big pile of code at the end — you catch it one file at a time.
+
+---
+
+# Part 2 — The story of each file
+
+> Picture NimbusSupport as a **support desk you're building from an empty room**.
+> Each file hires a colleague or installs a station. Read top to bottom — it's
+> the same order you type them, and the story only moves forward.
+
+### 1 · `config.py` — the office keys & address book
+
+The very first thing any office needs is to know *where things are* and *who it
+banks with*. This file walks in, opens the `.env` envelope (`load_dotenv`), and
+pins the important addresses to the wall: where the documents live, where orders
+and users are filed, the name of the knowledge shelf. It bundles the Azure
+secrets into one tidy `Settings` card, and `@lru_cache` means it reads that
+envelope **once** and hands everyone the same copy forever. Nobody in the
+building looks up an address any other way — they all ask config.
+
+### 2 · `kernel_setup.py` — hiring the brain, wiring the phone line
+
+Now we call Azure OpenAI and set up two phone lines: one to the **chat** model
+(the thinker) and one to the **embedding** model (the translator that turns text
+into meaning-numbers). `build_kernel()` is the desk we drop the chat line onto —
+a bare Kernel with a brain attached, ready for tools to be added later. If the
+credentials in config are wrong, this is where the phone won't dial — which is
+why we test it early.
+
+### 3 · `auth.py` — the reception desk
+
+Every visitor needs a badge. Reception reads `users.json` into memory, and when
+someone shows a username + password (`login`), it checks the book, and if they
+match, prints them a **token** (a random badge number) and remembers who's
+wearing it. `get_user` later reads a badge and says who it belongs to and their
+**role**. That role — customer or staff — is the single fact the security guard
+will lean on later. `STAFF_ROLES` is just the list of badges allowed everywhere.
+
+### 4 · `orders_data.py` — the filing cabinet
+
+A quiet little room: it opens `orders.json` once and keeps every order in a
+drawer called `ORDERS`. Two colleagues will use it — the Orders tool (to read an
+order) and the security guard (to check *whose* order it is). Nothing clever;
+just the source of truth for order records.
+
+### 5 · `session.py` — the notepad for each conversation
+
+Conversations need memory. For every chat thread, this keeps a `ChatSession`
+notepad: who's talking, the running thread so follow-ups remember context, and
+two scratch lists — the **citations** and **tool calls** gathered *this turn*.
+`start_turn()` wipes the scratch lines clean before each new question.
+`get_session` fetches the right notepad (or starts a fresh one). This notepad is
+how the deep parts of the system quietly report back to the screen.
+
+### 6 · `rag/retriever_types.py` — a shared label
+
+Tiny but necessary: one `Candidate` label (id, text, source, section, score) so
+the librarian and the picky assistant can pass search results back and forth
+without arguing about formats. Type it first so the next files can borrow it.
+
+### 7 · `rag/chunking.py` — tearing the manuals into index cards
+
+The policy manuals are too big to search whole, so this tears each one along its
+**headings** first (so a card never mixes two topics), then trims each piece to
+about **700 characters with 100 of overlap** — the overlap means a sentence
+split across two cards still makes sense on both. Out comes a stack of neat,
+self-contained index cards.
+
+### 8 · `rag/reranker.py` — the picky assistant
+
+Give this assistant a question and a short stack of candidate cards, and it asks
+the chat model one blunt question: *"put these in order, most useful first."* It
+reads the model's answer, keeps the order, and hands back the best few. It's the
+quality filter that turns "roughly relevant" into "actually the right passage."
+
+### 9 · `rag/retriever.py` — the librarian who searches two ways
+
+The heart of RAG. Ask a question and the librarian runs **two searches at once**:
+a **meaning** search (embeds your question, finds the 10 closest cards in
+ChromaDB) and a **keyword** search (BM25, the 10 best word-matches). It blends
+the two rankings with **RRF** (a fair way to merge two lists), keeps the top 8,
+then hands them to the picky assistant to cut down to the **final 4**. Broad net,
+then precise pick.
+
+### 10 · `rag/ingest.py` — stocking the shelves (run once)
+
+Before the librarian can find anything, the shelves must be stocked. This takes
+the index cards from chunking, sends them to the embedding line in **batches of
+16** to get their meaning-numbers, and files each one in ChromaDB with its text
+and its **citation** (which file, which section). Run it once and the knowledge
+base exists; re-run it whenever the manuals change.
+
+### 11 · `plugins/orders_plugin.py` — the orders tool on the belt
+
+A simple tool the agent can reach for: give it an order id and it opens the
+filing cabinet and reads back the status, items, tracking, or the refund owed.
+It trusts that *whether you're allowed to see this order* was already decided
+upstream — its only job is to look it up.
+
+### 12 · `plugins/currency_plugin.py` — the pocket calculator
+
+Another belt tool: convert an amount between currencies (USD, INR, EUR, GBP).
+The agent chains it after a refund lookup — "how much is that in rupees?" — by
+calling `get_rate` then `convert`. Fixed demo rates today; a real exchange-rate
+API tomorrow, same shape.
+
+### 13 · `plugins/policy_plugin.py` — the policy tool (the door to RAG)
+
+This is how the agent asks the library a question. It hands the query to the
+librarian, and — importantly — jots every source it used onto the session
+notepad as a **citation**, so the screen can show where the answer came from. If
+the library finds nothing, it says `NO_MATCH` plainly, and the agent will admit
+it doesn't know rather than guess.
+
+### 14 · `filters.py` ⭐ — the security guard at the door
+
+The most important colleague. This guard stands between the agent and **every**
+tool, and checks each attempt *before* it runs: it writes the attempt in the
+logbook (the trace you see on screen), **blocks** anything mentioning card
+numbers or CVV outright, and enforces the rule that a customer may only open
+**their own** orders while staff may open any. Because the guard is code — not a
+polite instruction to the model — no amount of clever wording talks past them.
+
+### 15 · `agent.py` — assembling the actual agent
+
+Now we put the person together. Take a fresh kernel (brain), clip on all three
+belt tools (Orders, Currency, Policy), post the security guard at the door, and
+hand over the **rulebook** (the instructions: answer only from the tools, cite
+your sources, never touch card data, say when you don't know). Auto tool-choice
+means the agent decides for itself which tool a question needs. One assembled
+NimbusSupport, ready per conversation.
+
+### 16 · `routes/auth.py` — the login window
+
+The first window customers reach: hand in username + password, and it asks
+reception to check them and returns a badge (token) plus your name and role.
+That badge rides along on every message afterwards.
+
+### 17 · `routes/chat.py` — the chat window (and the live stream)
+
+The main window. A message arrives with its badge; the window verifies it, wakes
+the agent, and — this is the trick — **streams the answer back as it's written**.
+Each token, each tool call, each citation is sent the instant it happens as a
+Server-Sent Event, so the customer watches the reply appear live. If the content
+shield or anything else trips, it sends a calm error instead of leaking the
+machinery.
+
+### 18 · `main.py` — opening the building
+
+Finally, unlock the doors. This creates the FastAPI app, opens it to the
+frontend (CORS), hangs both windows on the wall (the login and chat routers), and
+adds a small `/api/health` peephole so you can check from outside whether the
+knowledge shelves are stocked. Run it, and the support desk is open for business.
+
+---
+
+**The whole story in one breath:** config hands out the keys, the brain gets
+hired and the shelves get stocked, reception badges the visitor, the agent picks
+a tool, the guard checks it, the librarian finds the passage, and the answer
+streams back through the window — live, cited, and only ever showing what the
+visitor is allowed to see.

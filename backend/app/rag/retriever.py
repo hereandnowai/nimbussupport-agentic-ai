@@ -6,9 +6,12 @@ from functools import lru_cache
 import chromadb
 from rank_bm25 import BM25Okapi
 from app.config import CHROMA_DIR, COLLECTION_NAME
+from opentelemetry import trace
 from app.kernel_setup import azure_chat, azure_embedding
 from app.rag.reranker import llm_rerank
 from app.rag.retriever_types import Candidate
+
+_tracer = trace.get_tracer("nimbus.rag")
 
 RRF_K = 60
 VECTOR_TOP_N = 10
@@ -43,11 +46,19 @@ class HybridRetriever:
         self._id_to_index = {id_: i for i, id_ in enumerate(self._ids)}
 
     async def search(self, query: str, top_k: int = FINAL_TOP_K) -> list[Candidate]:
-        vector_ranked = await self._vector_search(query)
-        bm25_ranked = self._bm25_search(query)
-        fused_ids = self._reciprocal_rank_fusion([vector_ranked, bm25_ranked])
-        candidates = [self._to_candidate(id_) for id_ in fused_ids[:CANDIDATES_BEFORE_RERANK]]
-        return await llm_rerank(query, candidates, self._chat, top_k=top_k)
+        with _tracer.start_as_current_span("rag.search") as span:
+            span.set_attribute("query.len", len(query))
+            span.set_attribute("vector_top_n", VECTOR_TOP_N)
+            span.set_attribute("bm25_top_n", BM25_TOP_N)
+            span.set_attribute("final_k", top_k)
+            vector_ranked = await self._vector_search(query)
+            bm25_ranked = self._bm25_search(query)
+            fused_ids = self._reciprocal_rank_fusion([vector_ranked, bm25_ranked])
+            candidates = [self._to_candidate(id_) for id_ in fused_ids[:CANDIDATES_BEFORE_RERANK]]
+            results = await llm_rerank(query, candidates, self._chat, top_k=top_k)
+            span.set_attribute("candidates", len(candidates))
+            span.set_attribute("results", len(results))
+            return results
 
     async def _vector_search(self, query: str) -> list[str]:
         vector = (await self._embedder.generate_embeddings([query]))[0]

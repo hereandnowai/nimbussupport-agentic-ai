@@ -7,9 +7,12 @@ the agent's own instructions say."""
 from semantic_kernel import Kernel
 from semantic_kernel.filters import FilterTypes
 from semantic_kernel.functions import FunctionResult
+from opentelemetry import trace
 from app.auth import STAFF_ROLES
 from app.orders_data import ORDERS
 from app.session import ChatSession
+
+_tracer = trace.get_tracer("nimbus.guardrail")
 
 BLOCKED_KEYWORDS = ("card number", "cvv", "card_number", "creditcard")
 
@@ -30,20 +33,27 @@ def register_guardrail_filter(kernel: Kernel, session: ChatSession) -> None:
             "args": args,
             "blocked": False,
         }
-        if any(keyword in str(args).lower() for keyword in BLOCKED_KEYWORDS):
-            _block(context, "blocked: cannot process card details")
-            event["blocked"] = True
-            session.tool_calls.append(event)
-            return
-        if context.function.plugin_name == "Orders" and not _can_view_order(session, args.get("order_id", "")):
-            _block(context, "access denied: this order does not belong to your account")
-            event["blocked"] = True
-            session.tool_calls.append(event)
-            return
-        try:
-            await next(context)
-        finally:
-            session.tool_calls.append(event)  # record the call even if the function raised
+        with _tracer.start_as_current_span("guardrail.check") as span:
+            span.set_attribute("tool.plugin", context.function.plugin_name)
+            span.set_attribute("tool.function", context.function.name)
+            span.set_attribute("user.role", getattr(session.user, "role", "anon"))
+            if any(keyword in str(args).lower() for keyword in BLOCKED_KEYWORDS):
+                _block(context, "blocked: cannot process card details")
+                event["blocked"] = True
+                span.set_attribute("decision", "blocked_card")
+                session.tool_calls.append(event)
+                return
+            if context.function.plugin_name == "Orders" and not _can_view_order(session, args.get("order_id", "")):
+                _block(context, "access denied: this order does not belong to your account")
+                event["blocked"] = True
+                span.set_attribute("decision", "denied_rbac")
+                session.tool_calls.append(event)
+                return
+            span.set_attribute("decision", "allow")
+            try:
+                await next(context)
+            finally:
+                session.tool_calls.append(event)  # record the call even if the function raised
 
 
 def _can_view_order(session: ChatSession, order_id: str) -> bool:
