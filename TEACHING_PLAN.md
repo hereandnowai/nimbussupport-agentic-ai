@@ -323,6 +323,71 @@ account (click a card on the login screen), and run the questions in
 
 ---
 
+## Phase 8 — Observability (optional, add-on)
+
+Add **Langfuse** tracing so you can *see inside* every request — the prompt, the
+answer, tokens, cost, the RAG search, and the guardrail's decision. This is
+**additive**: everything below is inert unless `OBSERVABILITY_ENABLED=true`, so
+the app is unchanged when it's off. Build it *after* the app works — never
+before, or you'll debug two things at once. Full change record:
+[OBSERVABILITY_PLAN.md](OBSERVABILITY_PLAN.md).
+
+**The idea:** instrument with the OpenTelemetry *API* (a no-op until wired), and
+turn the SDK on in exactly one place (`main.py`). So the spans you add to
+`filters.py`/`retriever.py`/`chat.py` cost nothing until `setup_observability()`
+runs.
+
+### 1. Install packages & get Langfuse keys
+```bash
+cd backend
+uv add opentelemetry-sdk opentelemetry-exporter-otlp-proto-http \
+       opentelemetry-instrumentation-fastapi opentelemetry-instrumentation-httpx
+```
+Create a free **Langfuse Cloud** project → copy the public + secret keys → add to
+`backend/.env` (see the `# Observability` block in `.env.example`).
+
+### 2. `app/observability/redaction.py`
+A span processor that scrubs card-number-like patterns before anything leaves the
+app. No dependencies — type it first.
+
+### 3. `app/observability/otel.py`
+The single place the SDK is wired: builds the tracer, points the OTLP exporter at
+Langfuse (Basic-auth header from your keys), 100% sampling, auto-instruments
+FastAPI + httpx, excludes `/api/health` and the streaming-chunk spans. Imports
+`redaction`.
+
+### 4. `app/observability/__init__.py`
+One line: exports `setup_observability` so `main.py` can import it cleanly.
+
+### 5. Wire it in — `main.py` (2 lines)
+Import `setup_observability` and call `setup_observability(app)` right after the
+FastAPI app is created.
+
+✅ **Checkpoint — app still boots identically with it OFF and ON:**
+```bash
+OBSERVABILITY_ENABLED=false uv run uvicorn app.main:app --port 8000   # regression: unchanged
+uv run uvicorn app.main:app --port 8000                              # ON (keys in .env)
+```
+
+### 6. Add the custom spans (the signal that matters)
+- `filters.py` — a `guardrail.check` span tagging each decision (`allow` /
+  `blocked_card` / `denied_rbac`) with the user's role.
+- `rag/retriever.py` — a `rag.search` span with the retrieval details.
+- `routes/chat.py` — a `chat.turn` span carrying the **question and answer** and
+  the **session id**, so Langfuse shows readable conversations.
+
+✅ **Checkpoint — send one chat, then look in Langfuse:**
+```bash
+# login + ask a question (see Phase 6's curl), then open Langfuse →
+# Sessions → your conversation shows the question, the answer, tokens & cost;
+# a "someone else's order" question shows guardrail.check = denied_rbac.
+```
+
+**Off-switch / rollback:** `OBSERVABILITY_ENABLED=false`, or delete
+`app/observability/` + the inserted lines. The app is byte-for-byte its old self.
+
+---
+
 ## One-page build order (cheat sheet)
 
 | #  | File                                   | Teaches           | Checkpoint                             |
@@ -347,6 +412,13 @@ account (click a card on the login screen), and run the questions in
 | 17 | `routes/chat.py`                     | streaming chat    | (server)                               |
 | 18 | `main.py`                            | FastAPI app       | **run server** + `/api/health` |
 | 19 | frontend (given)                       | run the UI        | open`:5173`                          |
+| — | **Phase 8 — Observability (optional add-on)** | | |
+| 20 | `uv add …` OTel + Langfuse keys       | telemetry setup   | keys in `.env`                       |
+| 21 | `observability/redaction.py`         | PII scrub         | (used by otel)                         |
+| 22 | `observability/otel.py`              | wire SDK→Langfuse | (used by main)                         |
+| 23 | `observability/__init__.py`          | export setup      | import ok                              |
+| 24 | `main.py` (+2 lines)                  | turn it on        | boots on **and** off                   |
+| 25 | spans in `filters`/`retriever`/`chat` | the real signals | trace in Langfuse                      |
 
 **Golden rule of the order:** never type a file before the files it imports.
 That's why config → kernel → data → RAG → plugins → filter → agent → routes →
@@ -512,3 +584,60 @@ hired and the shelves get stocked, reception badges the visitor, the agent picks
 a tool, the guard checks it, the librarian finds the passage, and the answer
 streams back through the window — live, cited, and only ever showing what the
 visitor is allowed to see.
+
+---
+
+# Part 3 — The story of observability
+
+> The support desk works. But nobody can *see* what happens inside a
+> conversation once the door closes. So we install **CCTV** — cameras that
+> record every step of every request, and send the footage to a control room
+> (**Langfuse**) we can review any time. Nothing about how the desk *works*
+> changes; we only add cameras. And there's a master switch — flip it off and
+> the cameras simply aren't there.
+
+### 19 · `observability/redaction.py` — the privacy blur on the lens
+
+Before any footage leaves the building, this quietly blurs out anything that
+looks like a card number — a privacy filter on the camera itself. Even though
+the guard already blocks card data at the door, the camera promises never to
+record it either. Belt and suspenders.
+
+### 20 · `observability/otel.py` — the camera control room wiring
+
+The one room where all the cameras are actually switched on and pointed at
+Langfuse. It reads the master switch (`OBSERVABILITY_ENABLED`) — if it's off, it
+does nothing and leaves. If it's on, it builds the feed: authenticates to
+Langfuse with your keys, records **100%** of requests, auto-installs cameras on
+the front door (FastAPI) and the outbound calls to the AI (httpx), and — to keep
+the footage watchable — skips the boring health-check pings and the hundreds of
+tiny streaming frames. The privacy blur is wired in first, so it scrubs before
+anything is sent.
+
+### 21 · `observability/__init__.py` — the one labelled switch
+
+A single, clean handle — `setup_observability` — so the rest of the building can
+flip the whole camera system on with one line, without knowing any of the wiring
+behind the wall.
+
+### The cameras themselves (added inside existing rooms)
+
+These are just lenses clipped onto rooms that already exist — they see, they
+don't change anything:
+
+- **In `main.py`** — one line flips the master switch on as the building opens.
+- **In `filters.py`** (the guard) — a camera on the security desk that records
+  every decision: *allowed*, *blocked (card)*, or *denied (not your order)*.
+  This is the footage a compliance team actually wants.
+- **In `rag/retriever.py`** (the librarian) — a camera that logs each search:
+  how wide it cast the net, how many passages came back.
+- **In `routes/chat.py`** (the chat window) — the main camera. It captures the
+  **question** and the **final answer** as one clean clip, tagged with the
+  conversation so the control room can replay a whole chat in order.
+
+**What you gain:** open Langfuse and, for any question ever asked, replay exactly
+what was said, what the AI read, what it answered, what it cost, and every guard
+decision along the way — the difference between *"the AI did something weird"*
+and *"here's precisely what it did, and why."* And because it's all just cameras
+behind a switch, flipping `OBSERVABILITY_ENABLED=false` returns the desk to
+exactly how it ran before — no cameras, no change.
